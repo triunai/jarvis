@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(docker:*)",
+      "Bash(mkdir:*)",
+      "Bash(touch:*)",
+      "Bash(test:*)",
+      "Bash(npx supabase:*)",
+      "Bash(where docker:*)",
+      "Bash(cargo:*)",
+      "Bash(export:*)",
+      "Bash(cmd.exe:*)",
+      "Bash(\"C:/Users/Khumeren/.cargo/bin/cargo.exe\" test:*)",
+      "Bash(\"C:/Users/Khumeren/.cargo/bin/rustup.exe\" default:*)",
+      "Bash(winget:*)",
+      "Bash(C:/Users/Khumeren/.cargo/bin/rustup.exe show:*)",
+      "Bash(ls:*)",
+      "Bash(\"C:/Program Files \\(x86\\)/Microsoft Visual Studio/Installer/vs_installer.exe\" modify:*)",
+      "Bash(C:/Users/Khumeren/.cargo/bin/rustup.exe default:*)",
+      "Bash(\"C:/Users/Khumeren/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin/dlltool.exe\":*)"
+    ]
+  }
+}
