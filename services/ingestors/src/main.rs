@@ -47,7 +47,7 @@ async fn fetch_fmp_financials(pool: &sqlx::PgPool, fmp: &fetchers::fmp::FmpClien
 
     if let Some(p) = profile {
         if let Err(e) = db::financials::upsert_market_snapshot(
-            pool, ticker, p.price, p.mkt_cap, None,
+            pool, ticker, p.price, p.market_cap, None,
         ).await {
             error!(error = %e, "Failed to upsert market snapshot");
         }

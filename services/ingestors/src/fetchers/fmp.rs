@@ -30,7 +30,9 @@ pub struct FmpBalanceSheet {
     pub total_liabilities: Option<f64>,
     pub total_current_liabilities: Option<f64>,
     pub total_stockholders_equity: Option<f64>,
+    #[serde(default)]
     pub total_debt: Option<f64>,
+    #[serde(default)]
     pub net_debt: Option<f64>,
     pub cash_and_cash_equivalents: Option<f64>,
 }
@@ -42,7 +44,7 @@ pub struct FmpCashFlow {
     pub symbol: String,
     pub period: String,
     pub free_cash_flow: Option<f64>,
-    pub dividends_paid: Option<f64>,
+    pub common_dividends_paid: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -50,8 +52,7 @@ pub struct FmpCashFlow {
 pub struct FmpProfile {
     pub symbol: String,
     pub price: Option<f64>,
-    pub mkt_cap: Option<f64>,
-    #[serde(rename = "companyName")]
+    pub market_cap: Option<f64>,
     pub company_name: Option<String>,
 }
 
@@ -124,9 +125,9 @@ pub fn merge_statements(
         net_debt: balance.net_debt,
         cash: balance.cash_and_cash_equivalents,
         fcf: cashflow.free_cash_flow,
-        dividends_paid: cashflow.dividends_paid,
+        dividends_paid: cashflow.common_dividends_paid,
         shares_outstanding: income.weighted_average_shs_out,
-        market_cap: profile.and_then(|p| p.mkt_cap),
+        market_cap: profile.and_then(|p| p.market_cap),
         enterprise_value: None,
         stock_price: profile.and_then(|p| p.price),
     })
@@ -134,7 +135,7 @@ pub fn merge_statements(
 
 // -- FMP HTTP Client ----------------------------------------------------------
 
-const FMP_BASE: &str = "https://financialmodelingprep.com/api/v3";
+const FMP_BASE: &str = "https://financialmodelingprep.com/stable";
 
 pub struct FmpClient {
     http: reqwest::Client,
@@ -155,7 +156,7 @@ impl FmpClient {
         period: &str,
     ) -> Result<Vec<FmpIncomeStatement>, reqwest::Error> {
         let url = format!(
-            "{}/income-statement/{}?period={}&apikey={}",
+            "{}/income-statement?symbol={}&period={}&apikey={}",
             FMP_BASE, ticker, period, self.api_key
         );
         self.http.get(&url).send().await?.json().await
@@ -167,7 +168,7 @@ impl FmpClient {
         period: &str,
     ) -> Result<Vec<FmpBalanceSheet>, reqwest::Error> {
         let url = format!(
-            "{}/balance-sheet-statement/{}?period={}&apikey={}",
+            "{}/balance-sheet-statement?symbol={}&period={}&apikey={}",
             FMP_BASE, ticker, period, self.api_key
         );
         self.http.get(&url).send().await?.json().await
@@ -179,7 +180,7 @@ impl FmpClient {
         period: &str,
     ) -> Result<Vec<FmpCashFlow>, reqwest::Error> {
         let url = format!(
-            "{}/cash-flow-statement/{}?period={}&apikey={}",
+            "{}/cash-flow-statement?symbol={}&period={}&apikey={}",
             FMP_BASE, ticker, period, self.api_key
         );
         self.http.get(&url).send().await?.json().await
@@ -190,7 +191,7 @@ impl FmpClient {
         ticker: &str,
     ) -> Result<Vec<FmpProfile>, reqwest::Error> {
         let url = format!(
-            "{}/profile/{}?apikey={}",
+            "{}/profile?symbol={}&apikey={}",
             FMP_BASE, ticker, self.api_key
         );
         self.http.get(&url).send().await?.json().await
@@ -292,12 +293,12 @@ mod tests {
             symbol: "CVX".to_string(),
             period: "FY".to_string(),
             free_cash_flow: Some(15_231_000_000.0),
-            dividends_paid: Some(-11_200_000_000.0),
+            common_dividends_paid: Some(-11_200_000_000.0),
         };
         let profile = FmpProfile {
             symbol: "CVX".to_string(),
             price: Some(157.42),
-            mkt_cap: Some(290_123_000_000.0),
+            market_cap: Some(290_123_000_000.0),
             company_name: Some("Chevron Corporation".to_string()),
         };
 
