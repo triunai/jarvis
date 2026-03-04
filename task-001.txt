@@ -1,0 +1,557 @@
+# TASK-001 JARVIS v1 — Personal Financial Command Center
+
+**Status:** 🚧 Draft  
+**Type:** Feature (Greenfield System)  
+**Owner:** @Tender  
+**Stack:** Rust · Python · React/TypeScript · Supabase (Postgres) · OpenRouter  
+**Revenue Impact:** None (personal tool). Strategic value: accelerates financial literacy, builds polyglot portfolio, proves multi-agent architecture chops for future W2V AI features.
+
+---
+
+## 🧠 Context & Mental Model
+
+**Why:** You want a personal Bloomberg terminal with an AI brain and voice interface — a financial command center that sees the world (live data feeds), thinks (deterministic calculations + AI interpretation), and talks back to you (synthesized insights, alerts). You already have pieces (OFAC sanctions tracker with a DB). That becomes one module, not a separate app.
+
+**How to think about it:** JARVIS is four horizontal layers stacked on top of each other, each independently swappable. Data flows *up* from raw feeds through deterministic computation into AI interpretation and finally into your eyes and ears. The cardinal rule: **math is sacred** — the AI never touches the numbers, only interprets them. Every insight Jarvis gives you should be traceable back to auditable, reproducible calculations.
+
+**The mental model in one sentence:** *A read-heavy, event-driven, polyglot system where Rust crunches numbers, Python orchestrates intelligence, Supabase is the communication bus, and React is the window into all of it.*
+
+---
+
+## ⛔ Non-Goals (Scope Fence)
+
+- ❌ **Not a SaaS product.** No multi-tenancy, no user management (beyond your own Supabase auth), no billing. This is a personal tool. If you ever productize it, that's a separate task doc.
+- ❌ **Not real-time trading.** JARVIS does not execute trades. It informs decisions. No broker API integration in v1.
+- ❌ **Not a replacement for professional research platforms.** The data sources are free-tier. Coverage will have gaps. JARVIS augments your thinking — it doesn't replace Bloomberg/Refinitiv.
+- ❌ **Not a mobile app.** React web dashboard only. Mobile access is via responsive design or Telegram bot alerts, not a native app.
+- ❌ **Not building custom ML models.** The AI layer uses off-the-shelf LLMs via OpenRouter. No fine-tuning, no custom training. If you need specialized models later, that's a v2 concern.
+- ❌ **Not chasing perfection on data freshness.** Free-tier APIs have latency and rate limits. "Good enough" freshness (1-5 min for prices, 15 min for AIS, daily for macro) is the target. Institutional-grade real-time feeds are out of scope and budget.
+- ❌ **Not implementing all alert rule types in v1.** Start with 2-3 rule types (price divergence from intrinsic value, throughput threshold breach, simple ratio watchdogs). The rule engine is extensible, but v1 ships lean.
+
+---
+
+## 📐 Architecture & Contracts
+
+### The Four Layers
+
+The system is organized as four horizontal layers. Each layer has a single responsibility, communicates through well-defined contracts, and can be replaced or upgraded independently.
+
+```
+┌─────────────────────────────────────────────────────┐
+│  LAYER 4: PRESENTATION (what you see and talk to)   │
+│  React/TypeScript dashboard + Voice I/O             │
+├─────────────────────────────────────────────────────┤
+│  LAYER 3: INTELLIGENCE (the brain)                  │
+│  OpenRouter → Claude + intent classification        │
+├─────────────────────────────────────────────────────┤
+│  LAYER 2: PROCESSING (calculations and transforms)  │
+│  Rust: DCF engine, ratio calculator, alert rules    │
+├─────────────────────────────────────────────────────┤
+│  LAYER 1: DATA (what feeds everything)              │
+│  Market data, AIS feeds, macro, news, sanctions     │
+└─────────────────────────────────────────────────────┘
+```
+
+**Communication pattern:** Layers do NOT call each other directly. Supabase Postgres is the universal communication bus. Rust workers (Layer 1 + 2) write to the DB. Python agents (Layer 3) read from the DB. React (Layer 4) subscribes to DB changes via Supabase Realtime. The only exceptions are synchronous request-response flows where the user asks a question and needs an immediate answer — in those cases, the React app calls a Python agent endpoint directly, and the Python agent may call the Rust compute service via HTTP.
+
+---
+
+### Layer 1: Data — The Nervous System
+
+**Responsibility:** Ingest external data, normalize it, and persist it into Supabase. Every fetch becomes a time-series record. The system compounds historical data passively — six months of ingestion means six months of backtestable history.
+
+**Data Sources (Free-Tier v1):**
+
+| Source | What It Provides | Freshness Target | Free Tier Limits | Notes |
+|---|---|---|---|---|
+| **Financial Modeling Prep (FMP)** | Financial statements, ratios, company profiles, DCF inputs | Daily for statements, intraday for quotes | 250 req/day | **Primary financial data source.** Cleanest free API for structured financial data. |
+| **Alpha Vantage** | Real-time-ish stock/forex/commodity prices | 1-5 min bars | ~5 req/min, 500/day | Use for price feeds where FMP doesn't cover. Tight limits — be strategic. |
+| **yfinance (unofficial)** | Stock prices, basic financials | Varies | No official limit, can break | **Prototype-grade only.** Unofficial scraper, can rate-limit or break without notice. Use as fallback, never as sole source. |
+| **FRED** | Macro indicators (GDP, CPI, rates, money supply, unemployment) | Daily | Unlimited with API key | Best free macro data source in existence. |
+| **NewsAPI** | Real-time news headlines, snippets | Near-real-time | 100 req/day | Primary news source for v1. |
+| **GDELT** | Massive open news/events dataset | 15 min updates | Unlimited | Fallback/breadth source. Academic data format — needs more parsing than NewsAPI. |
+| **SearXNG (self-hosted)** | Meta-search engine for research queries | On-demand | Self-hosted, no limits | Deployed in Docker. Used by Research Agent for depth/breadth search patterns. |
+| **AIS Stream (or similar free AIS)** | Vessel positions, AIS data | 15 min (best-effort) | Varies, "developer tier" | **Best-effort module.** Free AIS feeds are unreliable. System must degrade gracefully when feed is down. |
+| **Existing Sanctions DB** | OFAC sanctions data | As maintained | N/A | Migrated into same Supabase instance. Becomes one more queryable dataset. |
+
+**Data Ingestion Pattern:**
+
+The Rust ingestion daemon runs as a single long-running process on Render. Internally, it spawns multiple async tasks, each polling a different data source on its own schedule:
+
+- **Every 1-5 min:** Price feeds (Alpha Vantage, yfinance fallback)
+- **Every 15 min:** AIS positions (when feed is healthy), news headlines
+- **Every 1-6 hours:** CDS spreads, bond yields, forex rates (where not covered by price feeds)
+- **Daily:** Financial statements (FMP), macro indicators (FRED), ratio recomputation
+- **Quarterly:** Full financial statement refresh, DCF recalculation triggers
+
+Each fetch cycle writes to an `ingestion_log` table: source, timestamp, records written, duration, and any errors. This is your "is the pipeline actually running" observability layer. If FMP starts returning 429s at 9am, you'll know by 9:01am because the log shows `error: rate_limited` instead of discovering at midnight that your ratios are 15 hours stale.
+
+**Raw vs Aggregate Table Split:**
+
+This is the single most important data architecture decision. The rule: **write heavy, subscribe lean.**
+
+- **Raw tables** (`raw_price_ticks`, `financials_raw_json`, `raw_vessel_positions`) store everything the APIs return. Full JSON payloads. These are your audit trail and your backtest goldmine. They are partitioned (via pg_partman) for performance and have retention policies (e.g., drop raw ticks older than 90 days, keep daily bars forever).
+- **Typed computation tables** (`financials_typed`, `ratios_daily`, `dcf_snapshots`) store normalized, typed columns that your Rust compute engine reads from. `SELECT revenue, fcf, net_debt FROM financials_typed WHERE ticker = $1` — not EAV self-join hell.
+- **UI-facing aggregate tables** (`ui_price_bars_15m`, `ui_price_bars_1h`, `ui_strait_throughput_15m`) are materialized views or rollup tables refreshed by pg_cron. These are what the React dashboard subscribes to via Supabase Realtime. They're lean, predictable, and don't hammer Realtime with per-tick updates.
+
+---
+
+### Layer 2: Processing — The Calculator
+
+**Responsibility:** Deterministic computation. Pure math. No AI. Every output is reproducible and auditable. If you run the same inputs through the same function twice, you get the same answer.
+
+**This layer is implemented as a Rust HTTP service (Axum) called `jarvis_core`.**
+
+Why Rust: these computations need to be fast (batch ratio calculation across 50 tickers), correct (floating point precision matters for DCF), and independently testable (curl the endpoint, verify the output, no Python/AI in the loop).
+
+Why HTTP (not PyO3): independently debuggable, independently deployable, zero compilation coupling with the Python layer. The network hop between Python and Rust on the same host is single-digit milliseconds — irrelevant for your use case. PyO3 is a v2 optimization if profiling ever shows the HTTP hop matters (it won't).
+
+**Compute Modules:**
+
+**DCF Engine**
+- Takes: ticker symbol (or directly: FCF history, growth rate assumptions, discount rate, terminal growth rate)
+- Pulls from: `financials_typed` table (FCF history, shares outstanding, net debt)
+- Computes: 10-year FCF projection, terminal value, present value of all cash flows, enterprise value, equity value, intrinsic value per share
+- Returns: full breakdown (projected FCF array, terminal value, present values, enterprise value, net debt, equity value, shares outstanding, intrinsic value per share, margin of safety vs current market price)
+- Stores: snapshot in `dcf_snapshots` table with full assumptions JSON for audit trail
+
+**Ratio Calculator**
+- Takes: ticker symbol + optional peer list (or auto-detect sector peers via FMP)
+- Pulls from: `financials_typed` table
+- Computes: P/E, P/B, EV/EBITDA, D/E, current ratio, ROE, ROA, FCF yield, dividend yield, interest coverage — the full ratio suite from your financial education
+- Returns: raw ratios + percentile ranking within sector peers
+- Stores: daily snapshot in `ratios_daily` table
+
+**Alert Rule Evaluator**
+- Takes: a rule definition (from `alert_rules` table) + current state
+- Pulls from: whichever tables the rule references (price data, throughput data, ratio data, portfolio positions)
+- Computes: boolean evaluation — did the condition trigger?
+- Returns: `{ triggered: bool, trigger_values: {...}, evaluated_at: timestamp }`
+- Stores: every evaluation in `rule_evaluations` table (not just triggers — all evaluations, for auditability and dedup). Triggered events write to `alerts_log`.
+- **Idempotency guarantee:** Each evaluation includes a `state_hash` of the inputs. If the same state produces the same trigger, it doesn't fire a duplicate alert. No 3am Telegram spam.
+
+**Derived Metrics (Strait Throughput)**
+- Takes: raw vessel positions from `raw_vessel_positions`
+- Computes: count of tankers passing through a geofenced zone (Hormuz strait: lat 26.0-27.5, lng 56.0-57.0) in a rolling 24-hour window, estimated barrel throughput
+- Returns: throughput record
+- Stores: in `strait_throughput_15m` rollup table (refreshed by pg_cron or triggered by new position inserts)
+- **This is the killer derived metric** — no external service gives you this. You build it from raw AIS data. It's what transforms "here are some ship positions" into "here's an actionable geopolitical signal."
+
+**The boundary between Layer 2 and Layer 3 is sacred.** The Rust service returns numbers, arrays, percentiles, booleans. It never returns natural language. It never interprets. That's the AI layer's job. This means when Claude says "Chevron is slightly overvalued," you can click through to the exact DCF snapshot and verify the math yourself. Auditability is trust.
+
+---
+
+### Layer 3: Intelligence — The Brain
+
+**Responsibility:** Interpret the numbers, synthesize research, route user intent, and generate natural language responses. This is the only layer that calls LLMs.
+
+**Runtime Architecture: 2 Services, 4 Faces**
+
+Instead of deploying four separate agent services (analyst, research, monitor, orchestrator), we run **two Python services** with **four API endpoint groups**. This gives conceptual clarity without operational overhead.
+
+**Service 1: Do Agent** (request-response workloads)
+Handles both analyst and research tasks. Internally, these have different execution profiles:
+
+- **Analyst face** (`/analyst/*`): Synchronous. Receives a question (e.g., "is Chevron overvalued?"), calls the Rust `jarvis_core` service for DCF + ratios, packages the results, sends them to Claude via OpenRouter for natural language interpretation, returns the response. Typical latency: 2-5 seconds.
+- **Research face** (`/research/*`): Potentially long-running. Receives a research query (e.g., "what's happening with Pakistan LNG supply?"), kicks off the breadth search → scrape → synthesize pipeline. Because this can take 15-30 seconds, research requests return a `run_id` immediately. The dashboard polls or subscribes to the `agent_runs` table for completion. This prevents a heavy research query from blocking analyst responses.
+
+**Service 2: Watch Agent** (event-driven loop)
+Runs continuously. Polls `alerts_log` for new triggered alerts, enriches them via Claude (adding context like "this affects X% of your portfolio, here's why it matters"), writes enriched alerts back to the DB. Also handles periodic tasks like re-evaluating watchlist theses against new data.
+
+**The Orchestrator: Not a Service**
+In v1, the orchestrator lives as an **Edge Function on Supabase** (or even simpler: logic in the React app). When the user speaks or types, the text goes to a lightweight intent classifier (a single Mistral call via OpenRouter) that returns `{ agent: "analyst" | "research" | "monitor", params: {...} }`. The React app then calls the appropriate endpoint directly. No separate orchestrator service to deploy, monitor, or debug.
+
+This works because at v1 scale, the routing logic is a glorified switch statement: does the user want to analyze a ticker, research a topic, or ask about an alert? Three branches. When the routing logic gets complex enough to justify its own service (multi-step conversations, context-dependent routing, agent chaining), you extract it. Not before.
+
+**The Conversational Context Window:**
+The orchestrator (whether in React or Edge Function) maintains a sliding window of the last 10-15 exchanges in local state. This means when you say "What about compared to Exxon?" after asking about Chevron, the intent classifier receives the full conversation context and correctly infers "compare Chevron's valuation to Exxon" without you restating. Standard conversation history management, but design it in from the start — retrofitting conversational context is painful.
+
+**Model Routing Strategy:**
+
+Start with **Claude-only via OpenRouter** for everything. One model, one set of failure modes, one response format to handle. Do not prematurely optimize into Claude/GPT-4o/Mistral routing until you have actual profiling data showing where specialized models would help.
+
+The one exception: the intent classifier can use a small/fast model (Mistral) from day one because it's a simple classification task and speed matters for the voice interaction feel.
+
+When you eventually add model routing, the `cost` field in `agent_runs` is what drives the optimization. After a month of data, you'll see patterns: "research synthesis costs $0.12 per query on Claude but the quality is necessary" vs "intent classification costs $0.003 on Claude but $0.0002 on Mistral with identical accuracy." Data-driven routing, not premature optimization.
+
+**Agent Contracts (The Law):**
+
+Every agent invocation produces a structured payload stored in `agent_runs`. No exceptions. The contract fields:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `run_id` | UUID | Unique identifier for this invocation |
+| `agent` | enum | Which face handled it (analyst / research / monitor / orchestrator) |
+| `status` | enum | pending / running / completed / failed |
+| `inputs_used` | JSONB | Exact tickers, periods, assumptions, query text, snapshot IDs referenced |
+| `computed` | JSONB | Deterministic outputs — DCF snapshot ID, ratio snapshot ID, rule evaluation ID |
+| `interpretation` | text | LLM-generated natural language response |
+| `confidence` | enum | high / medium / low (LLM self-assessed) |
+| `caveats` | text[] | Array of limitations, assumptions, risks the LLM flagged |
+| `sources` | JSONB[] | URLs + retrieval timestamps for any web sources used |
+| `model` | string | Which LLM model was used |
+| `tokens_in` | int | Input tokens consumed |
+| `tokens_out` | int | Output tokens generated |
+| `cost_usd` | decimal | Estimated cost of this invocation |
+| `latency_ms` | int | Total wall-clock time for the invocation |
+| `created_at` | timestamp | When the run started |
+| `completed_at` | timestamp | When the run finished (null if pending/running) |
+
+This contract is non-negotiable. It's how JARVIS stays trustworthy (auditability), how you optimize costs (routing data), and how you debug at 2am when something looks wrong (full replay capability).
+
+**Research Agent Pipeline (Breadth + Depth):**
+
+The research capability within the Do Agent follows a two-mode pattern:
+
+**Breadth Search** ("what's happening with X?"):
+1. User query hits SearXNG → returns top 10-15 results with snippets
+2. Lightweight LLM pass ranks results by relevance → top 3-5 selected
+3. Scrapling + trafilatura extracts clean article text from selected URLs (strip nav, ads, footers — send only article body to the LLM, cutting token cost by ~80%)
+4. Claude synthesizes across all extracted texts → structured analysis with claims + source attribution
+5. Results stored in `research_cache` (query hash + sources + extracted text + summary) AND embedded via pgvector into `research_embeddings` for future semantic retrieval
+
+**Depth Search** ("go deep on this specific article/topic"):
+1. Start from a specific URL (from breadth results or user-provided)
+2. Scrapling fetches full page → trafilatura extracts article body
+3. LLM extracts structured data (numbers, dates, entities, key claims)
+4. Optionally follow outbound links (configurable depth: 1-3 levels)
+5. LLM synthesizes across all pages → coherent deep analysis
+
+**Compounding Intelligence:** Every research query is cached and embedded. Over time, JARVIS builds a private knowledge base specific to your interests. Six months in, when you ask about Pakistan, it doesn't just search the web — it also runs a semantic similarity search against its own historical research. This is the pgvector payoff. "What did we conclude about Pakistan FX stress last month?" works even if the wording is completely different from the original query.
+
+**News Provider Interface:**
+
+A unified contract for news items regardless of source:
+
+| Field | Type | Purpose |
+|---|---|---|
+| `provider` | enum | newsapi / gdelt / searxng / manual |
+| `url` | string | Original article URL |
+| `title` | string | Headline |
+| `published_at` | timestamp | When the article was published |
+| `snippet` | text | First ~200 chars or API-provided summary |
+| `entities` | text[] | Extracted entities (countries, companies, people) |
+| `source_name` | string | Publisher name |
+| `raw_payload` | JSONB | Full original API response for audit/replay |
+| `retrieval_latency_ms` | int | How long the fetch took (for debugging slow responses) |
+| `fetched_at` | timestamp | When we retrieved it |
+
+Fallback chain: try NewsAPI first (cleaner, easier). If quota exceeded, fall back to GDELT for breadth. For depth on any specific article, use the scraper pipeline regardless of source.
+
+---
+
+### Layer 4: Presentation — The Interface
+
+**Responsibility:** Display data, receive user input (text + voice), subscribe to real-time updates. The dashboard is a single-page React/TypeScript app.
+
+**Dashboard Layout:**
+
+```
+┌──────────────────────────────────────────────────────────┐
+│  JARVIS DASHBOARD                      [🔴 LIVE] [⚙️]   │
+├──────────┬───────────────────────────────┬───────────────┤
+│          │                               │               │
+│ WATCHLIST│     MAIN ANALYSIS PANEL       │   ALERTS &    │
+│ + PORT-  │                               │   NEWS FEED   │
+│ FOLIO    │  (Contextual — shows last     │               │
+│          │   query result: DCF output,   │  Alert cards  │
+│ CVX  170 │   ratio comparison table,     │  with enriched│
+│  +2.1%   │   research synthesis,         │  context from │
+│  pos: 50 │   tanker map, macro chart)    │  Watch Agent  │
+│          │                               │               │
+│ GLD 5350 │                               │  News cards   │
+│  +0.3%   │                               │  with entity  │
+│  pos: 10 │                               │  tags         │
+│          │                               │               │
+├──────────┴───────────────────────────────┴───────────────┤
+│  🎙️ [HOLD TO SPEAK]          or          [Type here...] │
+│  [transcript / edit / send controls]                     │
+│  [Feed status: FMP ✅ | AV ✅ | AIS ⚠️ | FRED ✅]       │
+└──────────────────────────────────────────────────────────┘
+```
+
+**Key UI Principles:**
+- The **watchlist panel** is portfolio-aware. It doesn't just show prices — it shows YOUR positions, YOUR cost basis, YOUR P&L. This is what makes it personal.
+- The **main panel** is contextual. It shows whatever you last asked Jarvis about. Ask about Chevron → DCF breakdown + ratio table. Ask about Hormuz → throughput chart + tanker count. Ask a research question → synthesized analysis with source links.
+- The **alerts feed** shows enriched alerts from the Watch Agent. Not just "Hormuz throughput dropped" but "Hormuz throughput dropped 30% in 6 hours. This affects ~40% of global LNG transit. Your CVX position benefits from tightening supply. Your KSA watchlist item may see increased demand."
+- The **feed status bar** at the bottom shows the health of each data source. Green = healthy, yellow = degraded (AIS feed is the likely candidate), red = down. This comes from the `ingestion_log` table. You should always know if your data is fresh.
+
+**Voice Interaction Pipeline:**
+
+1. **Input:** User holds mic button → Web Speech API (built into Chrome, free, runs locally) transcribes in real-time → live transcript appears as user speaks
+2. **Review:** User releases button → full transcript displayed with three options: Re-record / Edit text / Send. Edit mode lets you fix transcription errors before sending. This review step is critical — Web Speech API is good but not perfect, especially with financial jargon and ticker symbols.
+3. **Routing:** Send fires the text to the intent classifier (Edge Function or in-app, calling Mistral via OpenRouter) → classifier returns agent + params → React calls the appropriate agent endpoint
+4. **Response:** Agent returns structured payload → React renders the analysis in the main panel → optionally, text-to-speech reads the interpretation aloud
+5. **Speech output:** OpenAI TTS API via OpenRouter (sounds dramatically better than browser-native `speechSynthesis`). ElevenLabs if you want a custom voice. Budget-conscious alternative: browser-native TTS is free and acceptable for v1.
+
+**Fallback:** Always have a text input box. Voice is great when you're at home, but sometimes you're in the office or on a commute. Text input goes through the same routing pipeline, just skips the STT step.
+
+**Supabase Realtime Subscriptions:**
+
+The dashboard subscribes to exactly three types of changes — no more, to keep Realtime load predictable:
+
+1. **`alerts_log` table INSERTs** → new alert cards appear in the alerts feed
+2. **`ui_price_bars_15m` table INSERTs** → watchlist prices update
+3. **`agent_runs` table UPDATEs** (status changes) → loading spinners resolve when long-running research queries complete
+
+All other data (DCF snapshots, ratio tables, full research results) is fetched on-demand when the user asks for it. The dashboard does not try to keep everything live all the time — that's how you melt Realtime at scale.
+
+---
+
+### Data Architecture — Schema Design Principles
+
+**Not providing exact DDL here** (your CC can generate that). Instead, these are the design principles and table groups that the schema must implement.
+
+**Table Groups:**
+
+**Group 1: Portfolio (your data)**
+- `accounts` — your brokerage/investment accounts
+- `positions` — current holdings (ticker, shares, avg cost, date acquired, account)
+- `transactions` — buy/sell history with notes (your thesis for each trade)
+- `watchlist` — tickers you're monitoring but don't own yet, with thesis text and target prices
+- `alert_rules` — user-defined rules (JSON condition + action + context prompt for enrichment)
+
+**Group 2: Market Data (external data, time-series)**
+- `raw_price_ticks` — partitioned by time (pg_partman), raw API responses, retention: 90 days
+- `financials_raw_json` — full JSON payloads from FMP per ticker per period, kept forever (audit trail)
+- `financials_typed` — normalized typed columns: ticker, period, revenue, cogs, gross_profit, operating_income, net_income, fcf, total_assets, total_liabilities, total_equity, shares_outstanding, net_debt, cash, etc. This is what the Rust compute engine reads.
+- `ui_price_bars_15m` / `ui_price_bars_1h` — materialized views or rollup tables, refreshed by pg_cron. These are Realtime-subscribed by the dashboard.
+
+**Group 3: Computed Outputs (Layer 2 results)**
+- `ratios_daily` — daily ratio snapshots per ticker: pe, pb, ev_ebitda, de, current_ratio, roe, roa, fcf_yield, dividend_yield, interest_coverage, plus sector percentile rankings
+- `dcf_snapshots` — full DCF calculation results with assumptions JSON, intrinsic value, margin of safety. One row per ticker per calculation run.
+- `rule_evaluations` — every rule evaluation (not just triggers), with state_hash for idempotency dedup
+- `alerts_log` — triggered alerts with full payload, enrichment text from Watch Agent, enrichment model + cost
+
+**Group 4: AIS / Tanker (best-effort module)**
+- `raw_vessel_positions` — AIS position reports: vessel_id, timestamp, lat, lng, speed, heading, destination, vessel_type. Partitioned by time.
+- `strait_transits` — derived: individual tanker transits through geofenced zones (Hormuz, Malacca, etc.)
+- `strait_throughput_15m` — rollup: vessel count + estimated barrel throughput per strait per 15-min window. Materialized view refreshed by pg_cron.
+
+**Group 5: Intelligence (Layer 3 outputs)**
+- `agent_runs` — the contract table. Every agent invocation, with all fields from the Agent Contract spec above.
+- `research_cache` — query hash, sources JSON, extracted texts, synthesis summary, created_at. Deduplication key: query_hash.
+- `research_embeddings` — pgvector table: chunk text, embedding vector (dimension depends on model, likely 1536 for OpenAI embeddings or 384 for a lighter model), metadata (source URL, research_cache_id, topic tags). HNSW or IVFFlat index for similarity search.
+- `research_chunks` — the raw extracted text chunks that correspond to embeddings, with source attribution.
+
+**Group 6: News**
+- `news_items` — normalized news items per the NewsProvider contract above. Provider, URL, title, published_at, snippet, entities, raw_payload, retrieval_latency_ms.
+
+**Group 7: Observability**
+- `ingestion_log` — one row per fetch cycle: source, fetched_at, records_written, duration_ms, error (nullable), http_status. This is your pipeline health dashboard.
+
+**Group 8: Existing**
+- `sanctions_*` — your existing OFAC sanctions schema, migrated into the same Supabase instance. Exposed as queryable data for the Research Agent.
+
+**Indexing Strategy (high-level):**
+- All time-series tables: index on `(ticker, timestamp)` or `(source, timestamp)` — this is your primary query pattern
+- `financials_typed`: index on `(ticker, period)` — you always query "give me Chevron's last 5 years"
+- `research_embeddings`: HNSW index on the vector column for approximate nearest neighbor search
+- `agent_runs`: index on `(agent, status, created_at)` — for the Watch Agent to find pending runs and for the dashboard to poll completion
+- `alert_rules`: index on `(enabled, last_evaluated_at)` — for the rule evaluation loop to find active rules efficiently
+- `news_items`: index on `(published_at, entities)` — for "give me recent news about Pakistan" queries
+
+**Retention Strategy:**
+- Raw ticks: 90 days (partitioned, drop old partitions via pg_cron)
+- Raw vessel positions: 90 days (same pattern)
+- Daily/hourly aggregates: forever (they're small)
+- Financial statements (raw JSON + typed): forever (your audit trail)
+- DCF snapshots + ratio snapshots: forever (track how valuations evolved)
+- Research cache + embeddings: forever (compounding intelligence)
+- Ingestion log: 30 days (observability, not long-term)
+- Agent runs: forever (cost tracking + audit trail)
+
+**pg_cron Schedule (approximate):**
+- Every 15 min: refresh `ui_price_bars_15m` materialized view
+- Every 1 hour: refresh `ui_price_bars_1h` materialized view
+- Every 15 min: refresh `strait_throughput_15m` materialized view (when AIS data is flowing)
+- Daily at midnight: drop raw tick partitions older than 90 days
+- Daily at midnight: drop raw vessel position partitions older than 90 days
+- Daily at 1am: refresh `ratios_daily` (trigger Rust compute via pg_net → Edge Function → Rust service)
+
+---
+
+### Infrastructure Architecture
+
+**Hosting Topology:**
+
+| Component | Host | Why |
+|---|---|---|
+| **React Dashboard** | Vercel (free tier) | Zero-config React deployment, global CDN, automatic previews |
+| **Rust Services** (ingestion daemon + jarvis_core compute) | Render (existing paid plan) | Long-running process support, reliable for daemon workloads |
+| **Python Agent Services** (Do Agent + Watch Agent) | Render (same plan) or Railway | Colocated with Rust for low-latency HTTP calls between them |
+| **Supabase** | Supabase Cloud (free tier to start) | Postgres + Realtime + Edge Functions + Auth + Vault, all managed |
+| **SearXNG** | Docker on Render or a small VPS | Self-hosted meta-search, needs to be always-on for research queries |
+
+**Secret Management:**
+- **Supabase Edge Functions:** use Supabase Vault for any secrets needed in Edge Functions (webhook auth tokens, etc.)
+- **Rust + Python services:** environment variables injected via Render/Railway secrets dashboard. Never committed to repo.
+- **CI/CD (GitHub Actions):** GitHub Actions secrets for any deployment-related credentials.
+- **One rule:** every API key (FMP, Alpha Vantage, FRED, OpenRouter, NewsAPI, ElevenLabs) is stored in exactly one place per deployment context. No `.env` files scattered across services.
+
+**Repo Structure:**
+
+```
+jarvis/
+├── apps/
+│   └── dashboard/              # React + TypeScript + Tailwind
+│       ├── src/
+│       │   ├── components/     # UI components (watchlist, analysis panel, alerts feed, voice input)
+│       │   ├── hooks/          # Supabase Realtime subscriptions, voice recording
+│       │   ├── services/       # API client for agent endpoints, intent classifier
+│       │   └── types/          # Shared TypeScript types matching agent contracts
+│       └── ...
+├── services/
+│   ├── agents/                 # Python
+│   │   ├── do_agent/           # Analyst + Research faces
+│   │   ├── watch_agent/        # Monitor + Alert enrichment loop
+│   │   ├── shared/             # Contracts (Pydantic models), OpenRouter client, embedding utils
+│   │   └── ...
+│   └── ingestors/              # Rust
+│       ├── src/
+│       │   ├── fetchers/       # One module per data source (fmp, alpha_vantage, fred, ais, news)
+│       │   ├── scheduler/      # Tokio-based interval manager for different polling frequencies
+│       │   └── health/         # /healthz endpoint with per-source status
+│       └── ...
+├── packages/
+│   └── jarvis_core/            # Rust compute library (Axum HTTP service)
+│       ├── src/
+│       │   ├── dcf/            # DCF engine
+│       │   ├── ratios/         # Ratio calculator
+│       │   ├── rules/          # Alert rule evaluator
+│       │   ├── geo/            # Geofencing / strait throughput computation
+│       │   └── api/            # Axum routes exposing all of the above
+│       └── ...
+├── supabase/
+│   ├── migrations/             # All schema changes, versioned
+│   ├── functions/              # Edge Functions (webhook receivers, intent classifier, pg_net targets)
+│   └── seed.sql                # Initial data (your portfolio positions, watchlist, alert rules)
+├── docker/
+│   └── searxng/                # SearXNG Docker compose config
+└── .github/
+    └── workflows/              # CI/CD + daily low-frequency ingestion jobs
+```
+
+---
+
+## 📝 Implementation Plan
+
+### Phase 0: Foundation (Week 0-1) — "Data flows, numbers appear"
+
+**Goal:** End-to-end data pipeline working. One ticker's financials flow from API → DB → screen. Portfolio tables exist and are seeded with your real positions.
+
+- [ ] **Supabase project setup** — create project, enable extensions (pgvector, pg_cron, pg_partman or native partitioning), configure Vault with API keys
+- [ ] **Schema migration v1** — all table groups from the Data Architecture section above. Portfolio tables seeded with your actual holdings (CVX, GLD, SLV, etc.) and watchlist (KSA, etc.)
+- [ ] **Rust ingestion daemon (scaffold)** — single Render service, Tokio runtime, one fetcher module (FMP) pulling CVX financials on a daily schedule. Writes to `financials_raw_json` + `financials_typed`. Writes to `ingestion_log` on every fetch cycle.
+- [ ] **Rust jarvis_core (scaffold)** — Axum HTTP service with one endpoint: a basic ratio calculator. Takes a ticker, reads from `financials_typed`, returns P/E + P/B + FCF yield. Deployed on Render.
+- [ ] **React dashboard (scaffold)** — bare Vite + React + TypeScript + Tailwind app on Vercel. Watchlist panel showing your positions (reads from Supabase directly). Main panel showing raw ratio output for CVX. No voice, no alerts, no Realtime yet.
+- [ ] **Verify:** You can open the dashboard, see your portfolio with live-ish prices, and see CVX's ratios calculated from real FMP data. The ingestion log shows green rows.
+
+**This phase is the "proof of blood flow."** If data moves from API → Postgres → screen, the architecture works. Everything after this is adding organs.
+
+---
+
+### Phase 1: The Calculator (Week 2-3) — "JARVIS does math"
+
+**Goal:** Full ratio dashboard + DCF engine for any ticker. Peer comparison. The processing layer proves itself as a standalone tool — useful even without AI.
+
+- [ ] **Expand ratio calculator** — all ratios from your financial education (P/E, P/B, EV/EBITDA, D/E, current ratio, ROE, ROA, FCF yield, dividend yield, interest coverage). Sector peer comparison with percentile rankings.
+- [ ] **DCF engine** — full implementation in Rust. 10-year projection, terminal value, WACC-based discounting, intrinsic value per share, margin of safety. Takes configurable assumptions (growth rate, discount rate, terminal growth). Stores snapshots.
+- [ ] **Expand ingestion** — add Alpha Vantage price feeds (1-5 min bars), FRED macro data (daily), yfinance as fallback. All writing to appropriate raw + typed tables.
+- [ ] **Materialized view rollups** — pg_cron refreshing `ui_price_bars_15m` and `ui_price_bars_1h` on schedule.
+- [ ] **Dashboard: analysis panel** — ratio comparison table (ticker vs peers), DCF breakdown view, price charts from rollup tables. Portfolio panel now shows P&L vs cost basis.
+- [ ] **Supabase Realtime** — dashboard subscribes to `ui_price_bars_15m` for live watchlist updates.
+- [ ] **Health check endpoint** on Rust ingestion daemon — `/healthz` returning uptime, last successful fetch per source, current error counts. Feed status bar in dashboard reads from this.
+- [ ] **Verify:** You can type any FMP-covered ticker, see full ratios + DCF output + peer comparison. Your watchlist updates every 15 min. You can see "is Chevron overvalued?" answered purely by math — intrinsic value vs market price with margin of safety.
+
+---
+
+### Phase 2: The Brain (Week 4-5) — "JARVIS thinks and talks"
+
+**Goal:** AI interpretation layer working. You can ask JARVIS a question in text or voice and get a natural language response grounded in real data. The system becomes conversational.
+
+- [ ] **Python Do Agent (scaffold)** — FastAPI service with analyst face + research face. Shared contracts (Pydantic models matching the Agent Contract spec). OpenRouter client wrapper with cost tracking.
+- [ ] **Analyst face** — `/analyst/interpret` endpoint. Takes a question + ticker, calls Rust jarvis_core for DCF + ratios, packages results, sends to Claude via OpenRouter with a well-crafted system prompt, returns structured response with interpretation + confidence + caveats. Stores in `agent_runs`.
+- [ ] **Intent classifier** — Edge Function (or in-app logic) calling Mistral via OpenRouter. Classifies user input into agent + params. Conversation context window (last 10-15 exchanges stored in React state) passed along for follow-up resolution.
+- [ ] **Voice input** — Web Speech API integration in React. Hold-to-speak button, live transcript, review/edit/send flow. Text input as always-available fallback.
+- [ ] **Voice output** — TTS integration (browser-native for v1, upgrade to OpenAI TTS later). JARVIS speaks its interpretation aloud after responding.
+- [ ] **Portfolio-aware responses** — when the analyst interprets DCF results, it references your positions: "Intrinsic value is $157. You bought at $168 with a DCA thesis. Current position is 6.5% above intrinsic — within your plan, but monitor if gap widens."
+- [ ] **Verify:** You can hold the mic button, say "Is Chevron overvalued?", see the transcript, send it, and get a spoken + written response that references real DCF numbers, your actual position, and includes confidence level and caveats. The agent_runs table logs the full invocation with cost.
+
+---
+
+### Phase 3: Research + Memory (Week 6-7) — "JARVIS reads and remembers"
+
+**Goal:** Research agent working with breadth and depth search. pgvector semantic memory accumulating. JARVIS starts building institutional knowledge.
+
+- [ ] **SearXNG deployment** — Docker container on Render or a small VPS. Verify it returns JSON search results for financial/geopolitical queries.
+- [ ] **Research face** — `/research/query` endpoint in Do Agent. Implements breadth search (SearXNG → rank → scrape → synthesize) and depth search (URL → scrape → extract → follow links → synthesize). Uses trafilatura for content extraction. Returns run_id for async polling.
+- [ ] **News ingestion** — NewsAPI fetcher added to Rust ingestion daemon (15-min polling). GDELT adapter as fallback. Both write to `news_items` table via the unified NewsProvider contract.
+- [ ] **pgvector pipeline** — after every research synthesis, chunk the extracted texts, generate embeddings (OpenAI embedding API or a lighter model), store in `research_embeddings`. Add HNSW index.
+- [ ] **Semantic research memory** — before every new research query, Do Agent first searches `research_embeddings` for relevant past research. If high-similarity results exist, they're included as context in the Claude synthesis prompt. JARVIS's knowledge compounds.
+- [ ] **Dashboard: research panel** — research results display with source links, confidence, and "based on X sources + Y past research items" attribution. News feed panel showing latest headlines with entity tags.
+- [ ] **Verify:** You can ask "What's happening with Pakistan LNG supply?" and get a synthesized answer from multiple web sources. Ask a related question a week later and see JARVIS reference its own past research alongside new results.
+
+---
+
+### Phase 4: Alerts + AIS (Week 8-10) — "JARVIS watches and warns"
+
+**Goal:** Monitor system operational. Alert rules firing and getting enriched. AIS tanker tracking live (best-effort). Telegram notifications for mobile alerts.
+
+- [ ] **Watch Agent** — Python service running continuous loop. Polls for triggered alerts in `alerts_log` that lack enrichment. Sends trigger context + portfolio impact + context prompt to Claude for enrichment. Writes enriched text back. Logs cost.
+- [ ] **Alert rules (v1 set):**
+  - Price divergence: "If ticker X's intrinsic value (from DCF) diverges from market price by more than Y%, alert"
+  - Throughput breach: "If strait throughput drops below X% of 30-day baseline, alert"
+  - Ratio watchdog: "If ticker X's debt-to-equity exceeds Y, alert"
+- [ ] **AIS integration** — AIS Stream adapter in Rust ingestion daemon. WebSocket consumer for vessel positions. Graceful degradation: if feed drops, ingestion_log shows errors, dashboard shows "AIS feed degraded" status, but system continues functioning for all non-AIS features.
+- [ ] **Strait throughput computation** — Rust geofencing logic processes raw positions into transit events, pg_cron rollup into `strait_throughput_15m`.
+- [ ] **Telegram bot** — simple bot that receives enriched alerts from Watch Agent and forwards to your Telegram. Mobile alerting without building a mobile app.
+- [ ] **Dashboard: alerts panel** — enriched alert cards with full context. Click-through to the underlying data (DCF snapshot, throughput chart, ratio that triggered). Alert history with timestamps.
+- [ ] **Feature flag for AIS** — entire AIS module behind a feature flag. If the free feed is unreliable, flip it off. Dashboard shows "AIS module disabled" instead of error states.
+- [ ] **Verify:** Set an alert rule for CVX price divergence. When the condition triggers (or force-trigger for testing), you get a Telegram message with enriched context referencing your portfolio. If AIS is working, you can see Hormuz throughput on the dashboard and get alerts when it drops.
+
+---
+
+### Phase 5: Polish + Compound (Week 11+) — "JARVIS gets smarter"
+
+**Goal:** Refinements, optimizations, and features that compound value over time. This is the ongoing phase — JARVIS is never "done."
+
+- [ ] **Sanctions DB migration** — migrate existing OFAC schema into Supabase. Expose as queryable data for Research Agent. Cross-reference sanctions with tanker tracking ("this vessel is linked to a sanctioned entity").
+- [ ] **Model routing optimization** — after accumulating agent_runs cost data, identify where cheaper models perform equally well. Route intent classification to Mistral, keep synthesis on Claude, experiment with GPT-4o for structured extraction.
+- [ ] **Advanced alert rules** — CDS spread widening, forex reserve depletion, multi-condition composite alerts ("Hormuz throughput down AND oil price up AND CVX below intrinsic value → strong buy signal").
+- [ ] **Backtesting** — use accumulated historical data to test trading theses retrospectively. "If I had followed JARVIS's DCF signals for the last 6 months, what would my returns look like?"
+- [ ] **Voice personality** — upgrade TTS to ElevenLabs with a custom voice. Make JARVIS sound like... JARVIS.
+- [ ] **Dashboard refinements** — dark mode (obviously), customizable layout panels, keyboard shortcuts for power users, export analysis to PDF/markdown.
+
+---
+
+## 🔑 Key Risks & Mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| **FMP free tier exhausted** (250 req/day) | No financial data updates | Batch requests efficiently. Cache aggressively. yfinance as fallback for prices. |
+| **AIS free feed unreliable** | No tanker tracking | Feature flag. Entire AIS module degrades gracefully. System works fine without it. |
+| **OpenRouter costs spiral** | Monthly bill surprises | `cost` field in agent_runs. Set monthly budget alerts. Route aggressively to cheaper models once profiling data exists. |
+| **Scraping targets block you** | Research agent blind spots | Prefer RSS/APIs over scraping. Cache everything. Multiple fallback sources. trafilatura handles varied site structures well. |
+| **Supabase free tier limits** | DB size or connection limits hit | Monitor usage. Retention policies keep raw data bounded. Upgrade to Pro ($25/mo) when justified. |
+| **Scope creep** | JARVIS eats W2V time | Strict phase boundaries. Each phase has a "Verify" checklist. If a phase takes >2x estimate, reassess scope. W2V customer deadlines take priority, always. |
+| **Single-developer bus factor** | Only you can maintain it | Contract-first design means the system is self-documenting. Agent runs are fully auditable. Schema migrations are versioned. A competent developer could onboard by reading this doc + the contracts. |
+
+---
+
+## 📌 Definition of "v1 Done"
+
+JARVIS v1 is done when all of these are true:
+
+1. You can say "Is Chevron overvalued?" into your mic and get a spoken response grounded in real DCF numbers and your actual portfolio position, within 10 seconds
+2. Your dashboard shows live-ish prices (15-min delay), your portfolio P&L, and a news feed
+3. At least one alert rule has fired and been enriched with portfolio-aware context
+4. Research queries return synthesized multi-source analysis and the results compound into semantic memory
+5. The ingestion pipeline has been running for >7 days without manual intervention
+6. You have >$0 of agent_runs cost data to make model routing decisions with
+
+Everything beyond that is Phase 5 — the forever phase where JARVIS keeps getting smarter.
+
+---
+
+**Next Step:** Lock this doc. Start Phase 0. First commit: Supabase schema migration + seed data with your real portfolio.
