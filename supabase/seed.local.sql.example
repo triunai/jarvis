@@ -1,0 +1,14 @@
+-- Copy this file to seed.local.sql and fill in your real holdings.
+-- seed.local.sql is gitignored and will NEVER be committed.
+--
+-- To load: npx supabase db execute --sql "$(cat supabase/seed.local.sql)"
+-- Or:      npx supabase db reset  (loads seed.sql, then manually load this)
+
+-- DELETE FROM positions; -- uncomment to replace sample data
+-- DELETE FROM accounts;
+
+-- INSERT INTO accounts (id, name, broker, account_type) VALUES
+--     ('your-uuid-here', 'Your Brokerage', 'Your Broker', 'brokerage');
+
+-- INSERT INTO positions (account_id, ticker, shares, avg_cost_basis, acquired_at, notes) VALUES
+--     ('your-uuid-here', 'CVX', 50, 168.00, '2024-06-15', 'Your actual thesis');
