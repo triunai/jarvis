@@ -1,7 +1,8 @@
 mod api;
+mod dcf;
 mod ratios;
 
-use axum::{routing::get, Router};
+use axum::{routing::{get, post}, Router};
 use sqlx::postgres::PgPoolOptions;
 use tower_http::cors::CorsLayer;
 use tracing::info;
@@ -27,7 +28,14 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/health", get(api::routes::health))
+        .route("/ratios/recompute-all", post(api::routes::recompute_all_ratios))
+        .route("/ratios/snapshot-daily", post(api::routes::snapshot_daily))
         .route("/ratios/{ticker}", get(api::routes::get_ratios))
+        .route("/ratios/{ticker}/latest", get(api::routes::get_latest_ratios))
+        .route("/ratios/{ticker}/peers", get(api::routes::get_peers_ratios))
+        .route("/ratios/{ticker}/recompute", post(api::routes::recompute_ratios))
+        .route("/dcf/{ticker}/run", post(api::routes::run_dcf_endpoint))
+        .route("/dcf/{ticker}/latest", get(api::routes::get_latest_dcf))
         .layer(CorsLayer::permissive())
         .with_state(pool);
 
