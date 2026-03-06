@@ -132,7 +132,15 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     let fmp = fetchers::fmp::FmpClient::new(fmp_key);
+    let news_client = std::env::var("NEWSAPI_KEY")
+        .ok()
+        .map(fetchers::news::NewsApiClient::new);
     let tickers_owned: Vec<String> = cli.tickers.split(',').map(|s| s.trim().to_string()).collect();
+    let news_queries: Vec<String> = std::env::var("NEWS_QUERIES")
+        .unwrap_or_else(|_| "oil energy,commodities gold,geopolitics sanctions".to_string())
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
 
     let health_state: health::SharedHealth = Arc::new(RwLock::new(health::HealthState::new()));
 
@@ -156,6 +164,11 @@ async fn main() -> anyhow::Result<()> {
         health_state.write().await.record_success("fmp_quotes");
         fetchers::peers::fetch_and_store_peers(&pool, &fmp, &ticker_refs).await;
         health_state.write().await.record_success("fmp_peers");
+        if let Some(ref nc) = news_client {
+            let query_refs: Vec<&str> = news_queries.iter().map(|s| s.as_str()).collect();
+            fetchers::news::fetch_and_store_news(&pool, nc, &query_refs).await;
+            health_state.write().await.record_success("newsapi");
+        }
         info!("Single fetch complete, exiting");
         return Ok(());
     }
@@ -208,10 +221,30 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // News task: every 15 minutes (if NEWSAPI_KEY is set)
+    let news_task = if let Some(nc) = news_client {
+        let pool_n = pool.clone();
+        let health_n = health_state.clone();
+        let queries_n = news_queries.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                let query_refs: Vec<&str> = queries_n.iter().map(|s| s.as_str()).collect();
+                fetchers::news::fetch_and_store_news(&pool_n, &nc, &query_refs).await;
+                health_n.write().await.record_success("newsapi");
+                info!("News cycle complete. Sleeping 15 minutes.");
+                tokio::time::sleep(Duration::from_secs(900)).await;
+            }
+        }))
+    } else {
+        info!("NEWSAPI_KEY not set, skipping news ingestion");
+        None
+    };
+
     tokio::select! {
         _ = financials_task => {},
         _ = quotes_task => {},
         _ = peers_task => {},
+        _ = async { if let Some(t) = news_task { t.await.ok(); } else { std::future::pending::<()>().await; } } => {},
     }
 
     Ok(())
