@@ -133,10 +133,34 @@ pub fn merge_statements(
     })
 }
 
+// -- Quote and Peer types -----------------------------------------------------
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FmpQuote {
+    pub symbol: String,
+    pub price: Option<f64>,
+    pub market_cap: Option<f64>,
+    #[serde(alias = "enterpriseValue")]
+    pub enterprise_value: Option<f64>,
+    pub volume: Option<f64>,
+    pub change_percentage: Option<f64>,
+    pub timestamp: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FmpPeerList {
+    pub symbol: String,
+    #[serde(alias = "peersList")]
+    pub peers_list: Vec<String>,
+}
+
 // -- FMP HTTP Client ----------------------------------------------------------
 
 const FMP_BASE: &str = "https://financialmodelingprep.com/stable";
 
+#[derive(Clone)]
 pub struct FmpClient {
     http: reqwest::Client,
     api_key: String,
@@ -192,6 +216,23 @@ impl FmpClient {
     ) -> Result<Vec<FmpProfile>, reqwest::Error> {
         let url = format!(
             "{}/profile?symbol={}&apikey={}",
+            FMP_BASE, ticker, self.api_key
+        );
+        self.http.get(&url).send().await?.json().await
+    }
+
+    pub async fn quote(&self, tickers: &[&str]) -> Result<Vec<FmpQuote>, reqwest::Error> {
+        let symbols = tickers.join(",");
+        let url = format!(
+            "{}/quote?symbol={}&apikey={}",
+            FMP_BASE, symbols, self.api_key
+        );
+        self.http.get(&url).send().await?.json().await
+    }
+
+    pub async fn stock_peers(&self, ticker: &str) -> Result<Vec<FmpPeerList>, reqwest::Error> {
+        let url = format!(
+            "{}/stock-peers?symbol={}&apikey={}",
             FMP_BASE, ticker, self.api_key
         );
         self.http.get(&url).send().await?.json().await
@@ -258,6 +299,65 @@ mod tests {
     fn test_map_period_type() {
         assert_eq!(map_period_type("FY"), "annual");
         assert_eq!(map_period_type("Q1"), "quarterly");
+    }
+
+    #[test]
+    fn test_parse_fmp_quote() {
+        let json = r#"{
+            "symbol": "CVX",
+            "price": 157.42,
+            "marketCap": 290123000000.0,
+            "enterpriseValue": 310000000000.0,
+            "volume": 5200000.0,
+            "changePercentage": -0.52,
+            "timestamp": 1700000000
+        }"#;
+
+        let quote: FmpQuote = serde_json::from_str(json).unwrap();
+        assert_eq!(quote.symbol, "CVX");
+        assert_eq!(quote.price, Some(157.42));
+        assert_eq!(quote.market_cap, Some(290_123_000_000.0));
+        assert_eq!(quote.enterprise_value, Some(310_000_000_000.0));
+        assert_eq!(quote.timestamp, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn test_parse_fmp_quote_missing_fields() {
+        let json = r#"{
+            "symbol": "CVX",
+            "price": 157.42
+        }"#;
+
+        let quote: FmpQuote = serde_json::from_str(json).unwrap();
+        assert_eq!(quote.symbol, "CVX");
+        assert_eq!(quote.price, Some(157.42));
+        assert_eq!(quote.market_cap, None);
+        assert_eq!(quote.enterprise_value, None);
+        assert_eq!(quote.timestamp, None);
+    }
+
+    #[test]
+    fn test_parse_fmp_peer_list() {
+        let json = r#"{
+            "symbol": "CVX",
+            "peersList": ["XOM", "COP", "BP", "SHEL"]
+        }"#;
+
+        let peer_list: FmpPeerList = serde_json::from_str(json).unwrap();
+        assert_eq!(peer_list.symbol, "CVX");
+        assert_eq!(peer_list.peers_list, vec!["XOM", "COP", "BP", "SHEL"]);
+    }
+
+    #[test]
+    fn test_parse_fmp_peer_list_empty() {
+        let json = r#"{
+            "symbol": "CVX",
+            "peersList": []
+        }"#;
+
+        let peer_list: FmpPeerList = serde_json::from_str(json).unwrap();
+        assert_eq!(peer_list.symbol, "CVX");
+        assert!(peer_list.peers_list.is_empty());
     }
 
     #[test]

@@ -1,9 +1,12 @@
 mod db;
 mod fetchers;
+mod health;
 
 use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
 use tracing::{error, info};
 
 #[derive(Parser)]
@@ -14,9 +17,17 @@ struct Cli {
 
     #[arg(long, default_value = "CVX")]
     tickers: String,
+
+    #[arg(long, default_value = "3002")]
+    health_port: u16,
 }
 
-async fn fetch_fmp_financials(pool: &sqlx::PgPool, fmp: &fetchers::fmp::FmpClient, ticker: &str) {
+async fn fetch_fmp_financials(
+    pool: &sqlx::PgPool,
+    fmp: &fetchers::fmp::FmpClient,
+    ticker: &str,
+    health: &health::SharedHealth,
+) {
     let start = Instant::now();
     info!(ticker, "Starting FMP financial fetch");
 
@@ -34,8 +45,9 @@ async fn fetch_fmp_financials(pool: &sqlx::PgPool, fmp: &fetchers::fmp::FmpClien
             (Ok(i), Ok(b), Ok(c), Ok(p)) => (i, b, c, p),
             (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
                 error!(ticker, error = %e, "FMP fetch failed");
+                health.write().await.record_error("fmp_financials", &e.to_string());
                 let _ = db::ingestion_log::log_ingestion(
-                    pool, "fmp", 0, duration_ms, Some(&e.to_string()), None,
+                    pool, "fmp_financials", 0, duration_ms, Some(&e.to_string()), None,
                     Some(&serde_json::json!({ "ticker": ticker })),
                 ).await;
                 return;
@@ -92,9 +104,10 @@ async fn fetch_fmp_financials(pool: &sqlx::PgPool, fmp: &fetchers::fmp::FmpClien
 
     let duration_ms = start.elapsed().as_millis() as i32;
     info!(ticker, records_written, duration_ms, "FMP fetch complete");
+    health.write().await.record_success("fmp_financials");
 
     let _ = db::ingestion_log::log_ingestion(
-        pool, "fmp", records_written, duration_ms, None, Some(200),
+        pool, "fmp_financials", records_written, duration_ms, None, Some(200),
         Some(&serde_json::json!({ "ticker": ticker })),
     ).await;
 }
@@ -119,23 +132,87 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     let fmp = fetchers::fmp::FmpClient::new(fmp_key);
-    let tickers: Vec<&str> = cli.tickers.split(',').map(|s| s.trim()).collect();
+    let tickers_owned: Vec<String> = cli.tickers.split(',').map(|s| s.trim().to_string()).collect();
+
+    let health_state: health::SharedHealth = Arc::new(RwLock::new(health::HealthState::new()));
+
+    // Spawn health HTTP server
+    let health_router = health::health_router(health_state.clone());
+    let health_addr = format!("0.0.0.0:{}", cli.health_port);
+    let health_listener = tokio::net::TcpListener::bind(&health_addr).await?;
+    let health_port = cli.health_port;
+    tokio::spawn(async move {
+        info!(port = health_port, "Health endpoint listening");
+        axum::serve(health_listener, health_router).await.ok();
+    });
 
     if cli.once {
         info!("Running single fetch cycle");
-        for ticker in &tickers {
-            fetch_fmp_financials(&pool, &fmp, ticker).await;
+        let ticker_refs: Vec<&str> = tickers_owned.iter().map(|s| s.as_str()).collect();
+        for ticker in &ticker_refs {
+            fetch_fmp_financials(&pool, &fmp, ticker, &health_state).await;
         }
+        fetchers::quote::fetch_and_store_quotes(&pool, &fmp, &ticker_refs).await;
+        health_state.write().await.record_success("fmp_quotes");
+        fetchers::peers::fetch_and_store_peers(&pool, &fmp, &ticker_refs).await;
+        health_state.write().await.record_success("fmp_peers");
         info!("Single fetch complete, exiting");
         return Ok(());
     }
 
     info!("Starting ingestion daemon");
-    loop {
-        for ticker in &tickers {
-            fetch_fmp_financials(&pool, &fmp, ticker).await;
+
+    // Financials task: every 24 hours
+    let pool_fin = pool.clone();
+    let fmp_fin = fmp.clone();
+    let tickers_fin = tickers_owned.clone();
+    let health_fin = health_state.clone();
+    let financials_task = tokio::spawn(async move {
+        loop {
+            let ticker_refs: Vec<&str> = tickers_fin.iter().map(|s| s.as_str()).collect();
+            for ticker in &ticker_refs {
+                fetch_fmp_financials(&pool_fin, &fmp_fin, ticker, &health_fin).await;
+            }
+            info!("Financials cycle complete. Sleeping 24 hours.");
+            tokio::time::sleep(Duration::from_secs(86_400)).await;
         }
-        info!("Cycle complete. Sleeping 24 hours.");
-        tokio::time::sleep(Duration::from_secs(86_400)).await;
+    });
+
+    // Quotes task: every 3 hours
+    let pool_q = pool.clone();
+    let fmp_q = fmp.clone();
+    let tickers_q = tickers_owned.clone();
+    let health_q = health_state.clone();
+    let quotes_task = tokio::spawn(async move {
+        loop {
+            let ticker_refs: Vec<&str> = tickers_q.iter().map(|s| s.as_str()).collect();
+            fetchers::quote::fetch_and_store_quotes(&pool_q, &fmp_q, &ticker_refs).await;
+            health_q.write().await.record_success("fmp_quotes");
+            info!("Quotes cycle complete. Sleeping 3 hours.");
+            tokio::time::sleep(Duration::from_secs(10_800)).await;
+        }
+    });
+
+    // Peers task: every 24 hours
+    let pool_p = pool.clone();
+    let fmp_p = fmp.clone();
+    let tickers_p = tickers_owned.clone();
+    let health_p = health_state.clone();
+    let peers_task = tokio::spawn(async move {
+        loop {
+            let ticker_refs: Vec<&str> = tickers_p.iter().map(|s| s.as_str()).collect();
+            fetchers::peers::fetch_and_store_peers(&pool_p, &fmp_p, &ticker_refs).await;
+            health_p.write().await.record_success("fmp_peers");
+            info!("Peers cycle complete. Sleeping 24 hours.");
+            tokio::time::sleep(Duration::from_secs(86_400)).await;
+        }
+    });
+
+    tokio::select! {
+        _ = financials_task => {},
+        _ = quotes_task => {},
+        _ = peers_task => {},
     }
+
+    Ok(())
 }
