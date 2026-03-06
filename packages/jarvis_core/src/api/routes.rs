@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::Json,
 };
@@ -7,6 +7,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::dcf::engine::{run_dcf, DcfInput};
 use crate::ratios::calculator::{compute_ratios, FinancialsInput, RatioOutput};
@@ -635,4 +636,436 @@ pub async fn snapshot_daily(
         "rows_affected": result.rows_affected(),
         "date": chrono::Utc::now().date_naive().to_string(),
     })))
+}
+
+// ===========================================================================
+// Alert endpoints (Phase 4)
+// ===========================================================================
+
+use crate::rules::evaluator::{
+    self, AlertRule, validate_condition,
+};
+
+// ---------------------------------------------------------------------------
+// POST /alerts/evaluate — evaluate all enabled rules
+// ---------------------------------------------------------------------------
+
+pub async fn evaluate_alerts(
+    State(pool): State<PgPool>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // 1. Load all enabled rules
+    let rules = sqlx::query_as::<_, AlertRule>(
+        r#"SELECT id, name, rule_type, condition, ticker, cooldown_hours, last_triggered
+           FROM alert_rules
+           WHERE enabled = true"#,
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to load rules: {e}")))?;
+
+    let mut evaluated = 0u32;
+    let mut triggered = 0u32;
+    let mut skipped = 0u32;
+    let mut errors: Vec<serde_json::Value> = Vec::new();
+
+    for rule in &rules {
+        // 2. Evaluate the rule
+        let eval_result = match evaluator::evaluate_rule(&pool, rule).await {
+            Ok(eval) => eval,
+            Err(e) => {
+                errors.push(serde_json::json!({
+                    "rule_id": rule.id,
+                    "rule_name": rule.name,
+                    "error": e,
+                }));
+                continue;
+            }
+        };
+
+        evaluated += 1;
+
+        // 3. Persist rule_evaluation
+        let eval_id = Uuid::new_v4();
+        if let Err(e) = sqlx::query(
+            r#"INSERT INTO rule_evaluations (id, rule_id, triggered, state_hash, trigger_values, evaluated_at)
+               VALUES ($1, $2, $3, $4, $5, NOW())"#,
+        )
+        .bind(eval_id)
+        .bind(rule.id)
+        .bind(eval_result.triggered)
+        .bind(&eval_result.state_hash)
+        .bind(&eval_result.trigger_values)
+        .execute(&pool)
+        .await
+        {
+            errors.push(serde_json::json!({
+                "rule_id": rule.id,
+                "error": format!("Failed to persist evaluation: {e}"),
+            }));
+            continue;
+        }
+
+        // 4. Update last_evaluated on the rule
+        let _ = sqlx::query(
+            "UPDATE alert_rules SET last_evaluated = NOW(), updated_at = NOW() WHERE id = $1",
+        )
+        .bind(rule.id)
+        .execute(&pool)
+        .await;
+
+        // 5. If triggered, check idempotency then create alerts_log entry
+        if eval_result.triggered {
+            let recently_fired = evaluator::is_recently_triggered(
+                &pool,
+                rule.id,
+                &eval_result.state_hash,
+                rule.cooldown_hours,
+            )
+            .await
+            .unwrap_or(false);
+
+            if recently_fired {
+                skipped += 1;
+                continue;
+            }
+
+            triggered += 1;
+
+            // Insert alerts_log
+            let alert_id = Uuid::new_v4();
+            if let Err(e) = sqlx::query(
+                r#"INSERT INTO alerts_log (
+                    id, rule_id, evaluation_id, rule_name, rule_type,
+                    trigger_values, triggered_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, NOW())"#,
+            )
+            .bind(alert_id)
+            .bind(rule.id)
+            .bind(eval_id)
+            .bind(&rule.name)
+            .bind(&rule.rule_type)
+            .bind(&eval_result.trigger_values)
+            .execute(&pool)
+            .await
+            {
+                errors.push(serde_json::json!({
+                    "rule_id": rule.id,
+                    "error": format!("Failed to create alert log: {e}"),
+                }));
+                continue;
+            }
+
+            // Update last_triggered on the rule
+            let _ = sqlx::query(
+                "UPDATE alert_rules SET last_triggered = NOW(), updated_at = NOW() WHERE id = $1",
+            )
+            .bind(rule.id)
+            .execute(&pool)
+            .await;
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "total_rules": rules.len(),
+        "evaluated": evaluated,
+        "triggered": triggered,
+        "skipped_cooldown": skipped,
+        "errors": errors,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// GET /alerts/rules — list all alert rules
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, sqlx::FromRow, Serialize)]
+pub struct AlertRuleRow {
+    id: Uuid,
+    name: String,
+    rule_type: String,
+    enabled: bool,
+    condition: serde_json::Value,
+    context_prompt: Option<String>,
+    ticker: Option<String>,
+    cooldown_hours: i32,
+    last_triggered: Option<chrono::DateTime<chrono::Utc>>,
+    last_evaluated: Option<chrono::DateTime<chrono::Utc>>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn list_alert_rules(
+    State(pool): State<PgPool>,
+) -> Result<Json<Vec<AlertRuleRow>>, (StatusCode, String)> {
+    let rules = sqlx::query_as::<_, AlertRuleRow>(
+        r#"SELECT id, name, rule_type, enabled, condition, context_prompt, ticker,
+                  cooldown_hours, last_triggered, last_evaluated, created_at, updated_at
+           FROM alert_rules
+           ORDER BY created_at DESC"#,
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(rules))
+}
+
+// ---------------------------------------------------------------------------
+// POST /alerts/rules — create a new alert rule
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct CreateAlertRuleRequest {
+    pub name: String,
+    pub rule_type: String,
+    pub condition: serde_json::Value,
+    pub context_prompt: Option<String>,
+    pub ticker: Option<String>,
+    pub cooldown_hours: Option<i32>,
+    pub enabled: Option<bool>,
+}
+
+pub async fn create_alert_rule(
+    State(pool): State<PgPool>,
+    Json(body): Json<CreateAlertRuleRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Validate condition shape
+    validate_condition(&body.rule_type, &body.condition)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let id = Uuid::new_v4();
+    let cooldown = body.cooldown_hours.unwrap_or(24);
+    let enabled = body.enabled.unwrap_or(true);
+
+    sqlx::query(
+        r#"INSERT INTO alert_rules (id, name, rule_type, enabled, condition, context_prompt, ticker, cooldown_hours)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
+    )
+    .bind(id)
+    .bind(&body.name)
+    .bind(&body.rule_type)
+    .bind(enabled)
+    .bind(&body.condition)
+    .bind(&body.context_prompt)
+    .bind(&body.ticker)
+    .bind(cooldown)
+    .execute(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "name": body.name,
+        "rule_type": body.rule_type,
+        "enabled": enabled,
+        "cooldown_hours": cooldown,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// PUT /alerts/rules/{id} — update a rule
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAlertRuleRequest {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub condition: Option<serde_json::Value>,
+    pub context_prompt: Option<String>,
+    pub ticker: Option<String>,
+    pub cooldown_hours: Option<i32>,
+}
+
+pub async fn update_alert_rule(
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateAlertRuleRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Read existing rule to get rule_type for validation
+    let existing = sqlx::query_scalar::<_, String>(
+        "SELECT rule_type FROM alert_rules WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .ok_or((StatusCode::NOT_FOUND, format!("Rule {id} not found")))?;
+
+    // If condition is being updated, validate it
+    if let Some(ref cond) = body.condition {
+        validate_condition(&existing, cond)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
+
+    // Build dynamic UPDATE
+    sqlx::query(
+        r#"UPDATE alert_rules SET
+            name = COALESCE($2, name),
+            enabled = COALESCE($3, enabled),
+            condition = COALESCE($4, condition),
+            context_prompt = COALESCE($5, context_prompt),
+            ticker = COALESCE($6, ticker),
+            cooldown_hours = COALESCE($7, cooldown_hours),
+            updated_at = NOW()
+           WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(&body.name)
+    .bind(body.enabled)
+    .bind(&body.condition)
+    .bind(&body.context_prompt)
+    .bind(&body.ticker)
+    .bind(body.cooldown_hours)
+    .execute(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "updated": true,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// GET /alerts/log — recent alerts with enrichment
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct AlertsLogQuery {
+    pub limit: Option<i64>,
+    pub acknowledged: Option<bool>,
+}
+
+#[derive(Debug, sqlx::FromRow, Serialize)]
+pub struct AlertLogRow {
+    id: Uuid,
+    rule_id: Uuid,
+    evaluation_id: Option<Uuid>,
+    rule_name: String,
+    rule_type: String,
+    trigger_values: serde_json::Value,
+    portfolio_impact: Option<serde_json::Value>,
+    enrichment: Option<String>,
+    enrichment_model: Option<String>,
+    enrichment_cost: Option<f64>,
+    agent_run_id: Option<Uuid>,
+    acknowledged: bool,
+    triggered_at: chrono::DateTime<chrono::Utc>,
+    enriched_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub async fn get_alerts_log(
+    State(pool): State<PgPool>,
+    Query(params): Query<AlertsLogQuery>,
+) -> Result<Json<Vec<AlertLogRow>>, (StatusCode, String)> {
+    let limit = params.limit.unwrap_or(50).min(200);
+
+    let rows = match params.acknowledged {
+        Some(ack) => {
+            sqlx::query_as::<_, AlertLogRow>(
+                r#"SELECT id, rule_id, evaluation_id, rule_name, rule_type,
+                          trigger_values, portfolio_impact, enrichment,
+                          enrichment_model, enrichment_cost::float8 AS enrichment_cost,
+                          agent_run_id, acknowledged, triggered_at, enriched_at
+                   FROM alerts_log
+                   WHERE acknowledged = $1
+                   ORDER BY triggered_at DESC
+                   LIMIT $2"#,
+            )
+            .bind(ack)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await
+        }
+        None => {
+            sqlx::query_as::<_, AlertLogRow>(
+                r#"SELECT id, rule_id, evaluation_id, rule_name, rule_type,
+                          trigger_values, portfolio_impact, enrichment,
+                          enrichment_model, enrichment_cost::float8 AS enrichment_cost,
+                          agent_run_id, acknowledged, triggered_at, enriched_at
+                   FROM alerts_log
+                   ORDER BY triggered_at DESC
+                   LIMIT $1"#,
+            )
+            .bind(limit)
+            .fetch_all(&pool)
+            .await
+        }
+    }
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(rows))
+}
+
+// ---------------------------------------------------------------------------
+// POST /alerts/{id}/acknowledge — mark an alert as acknowledged
+// ---------------------------------------------------------------------------
+
+pub async fn acknowledge_alert(
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let result = sqlx::query(
+        "UPDATE alerts_log SET acknowledged = true WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if result.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, format!("Alert {id} not found")));
+    }
+
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "acknowledged": true,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// GET /straits/{strait}/throughput — recent throughput data
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ThroughputQuery {
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, sqlx::FromRow, Serialize)]
+pub struct ThroughputRow {
+    id: Uuid,
+    strait: String,
+    window_start: chrono::DateTime<chrono::Utc>,
+    window_end: chrono::DateTime<chrono::Utc>,
+    vessel_count: i32,
+    tanker_count: Option<i32>,
+    lng_count: Option<i32>,
+    estimated_barrels: Option<f64>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn get_strait_throughput(
+    State(pool): State<PgPool>,
+    Path(strait): Path<String>,
+    Query(params): Query<ThroughputQuery>,
+) -> Result<Json<Vec<ThroughputRow>>, (StatusCode, String)> {
+    let limit = params.limit.unwrap_or(96).min(500); // default ~24h of 15m windows
+
+    let rows = sqlx::query_as::<_, ThroughputRow>(
+        r#"SELECT id, strait, window_start, window_end,
+                  vessel_count, tanker_count, lng_count,
+                  estimated_barrels::float8 AS estimated_barrels, created_at
+           FROM strait_throughput_15m
+           WHERE strait = $1
+           ORDER BY window_start DESC
+           LIMIT $2"#,
+    )
+    .bind(&strait)
+    .bind(limit)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(rows))
 }

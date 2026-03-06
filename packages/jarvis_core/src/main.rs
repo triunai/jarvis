@@ -1,8 +1,9 @@
 mod api;
 mod dcf;
 mod ratios;
+mod rules;
 
-use axum::{routing::{get, post}, Router};
+use axum::{routing::{get, post, put}, Router};
 use sqlx::postgres::PgPoolOptions;
 use tower_http::cors::CorsLayer;
 use tracing::info;
@@ -36,6 +37,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/ratios/{ticker}/recompute", post(api::routes::recompute_ratios))
         .route("/dcf/{ticker}/run", post(api::routes::run_dcf_endpoint))
         .route("/dcf/{ticker}/latest", get(api::routes::get_latest_dcf))
+        // Alert routes
+        .route("/alerts/evaluate", post(api::routes::evaluate_alerts))
+        .route("/alerts/rules", get(api::routes::list_alert_rules))
+        .route("/alerts/rules", post(api::routes::create_alert_rule))
+        .route("/alerts/rules/{id}", put(api::routes::update_alert_rule))
+        .route("/alerts/log", get(api::routes::get_alerts_log))
+        .route("/alerts/{id}/acknowledge", post(api::routes::acknowledge_alert))
+        // Strait routes
+        .route("/straits/{strait}/throughput", get(api::routes::get_strait_throughput))
         .layer(CorsLayer::permissive())
         .with_state(pool);
 

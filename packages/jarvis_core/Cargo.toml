@@ -16,3 +16,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower-http = { version = "0.6", features = ["cors"] }
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
