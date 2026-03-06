@@ -7,12 +7,19 @@ import httpx
 
 # OpenRouter pricing (approximate, per 1M tokens)
 MODEL_COSTS = {
+    "anthropic/claude-opus-4": {"input": 15.0, "output": 75.0},
     "anthropic/claude-sonnet-4": {"input": 3.0, "output": 15.0},
     "anthropic/claude-haiku-3.5": {"input": 0.80, "output": 4.0},
-    "mistralai/mistral-small-3.1-24b-instruct": {"input": 0.10, "output": 0.30},
+    "deepseek/deepseek-chat-v3-0324": {"input": 0.27, "output": 1.10},
+    "deepseek/deepseek-reasoner": {"input": 0.55, "output": 2.19},
 }
 
-DEFAULT_MODEL = "anthropic/claude-sonnet-4"
+# Opus for the analyst face (the voice of JARVIS), DeepSeek V3 for everything else
+MODEL_ANALYST = "anthropic/claude-opus-4"
+MODEL_RESEARCH = "deepseek/deepseek-chat-v3-0324"
+MODEL_CHEAP = "deepseek/deepseek-chat-v3-0324"
+
+DEFAULT_MODEL = MODEL_RESEARCH
 
 
 @dataclass

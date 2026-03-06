@@ -10,7 +10,7 @@ from .contracts import (
     AgentRun, AgentType, AnalystRequest, AnalystResponse,
     Confidence, RunStatus,
 )
-from .openrouter import DEFAULT_MODEL
+from .openrouter import MODEL_ANALYST
 
 router = APIRouter()
 
@@ -110,7 +110,7 @@ async def interpret(req: AnalystRequest, request: Request):
     ]
 
     try:
-        llm_resp = await openrouter.chat(messages)
+        llm_resp = await openrouter.chat(messages, model=MODEL_ANALYST)
     except Exception as e:
         # Persist failed run
         latency_ms = int((time.monotonic() - start) * 1000)

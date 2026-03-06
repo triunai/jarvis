@@ -11,12 +11,12 @@ import httpx
 # ---------------------------------------------------------------------------
 
 MODEL_COSTS = {
+    "anthropic/claude-opus-4": {"input": 15.0, "output": 75.0},
     "anthropic/claude-sonnet-4": {"input": 3.0, "output": 15.0},
-    "anthropic/claude-haiku-3.5": {"input": 0.80, "output": 4.0},
-    "mistralai/mistral-small-3.1-24b-instruct": {"input": 0.10, "output": 0.30},
+    "deepseek/deepseek-chat-v3-0324": {"input": 0.27, "output": 1.10},
 }
 
-ENRICHMENT_MODEL = "anthropic/claude-haiku-3.5"
+ENRICHMENT_MODEL = "deepseek/deepseek-chat-v3-0324"
 
 
 @dataclass

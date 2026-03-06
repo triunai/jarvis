@@ -634,7 +634,7 @@ async def _rank_results(
     try:
         resp = await openrouter.chat(
             messages,
-            model="anthropic/claude-haiku-3.5",
+            model="deepseek/deepseek-chat-v3-0324",
             temperature=0.1,
             max_tokens=200,
         )
