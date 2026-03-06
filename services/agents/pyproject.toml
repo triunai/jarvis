@@ -10,7 +10,10 @@ dependencies = [
     "openai>=1.50",
     "supabase>=2.0",
     "python-dotenv>=1.0",
+    "trafilatura>=2.0",
+    "numpy>=1.26",
 ]
 
 [project.scripts]
 jarvis-agents = "do_agent.main:start"
+jarvis-watch = "watch_agent.main:start"

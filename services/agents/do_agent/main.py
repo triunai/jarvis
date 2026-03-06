@@ -21,6 +21,8 @@ async def lifespan(app: FastAPI):
         http=app.state.http,
     )
     app.state.jarvis_core_url = os.getenv("JARVIS_CORE_URL", "http://localhost:3001")
+    app.state.searxng_url = os.getenv("SEARXNG_URL", "http://localhost:8888")
+    app.state.openai_api_key = os.getenv("OPENAI_API_KEY", "")
     app.state.supabase = get_supabase()
     yield
     await app.state.http.aclose()

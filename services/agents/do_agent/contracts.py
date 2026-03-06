@@ -65,8 +65,26 @@ class ResearchRequest(BaseModel):
     query: str
 
 
+class ResearchDepthRequest(BaseModel):
+    url: str
+    research_cache_id: str | None = None
+    follow_links: bool = True
+    max_depth: int = 1
+
+
 class ResearchResponse(BaseModel):
     run_id: UUID
     status: RunStatus
     summary: str | None = None
     sources: list[dict] | None = None
+    past_research_count: int = 0
+
+
+class ResearchResult(BaseModel):
+    run_id: UUID
+    status: RunStatus
+    query: str | None = None
+    summary: str | None = None
+    sources: list[dict] | None = None
+    past_research_used: list[dict] | None = None
+    created_at: datetime | None = None
